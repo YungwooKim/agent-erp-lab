@@ -141,9 +141,13 @@ jobs:
               return;
             }
 
-            const comments = await github.paginate(github.rest.issues.listComments, {
+            // 이 워크플로가 단 코멘트만 센다. 외부인이 표식을 흉내 내 횟수를 조작하지 못하게
+            // 작성자가 저장소 주인(개인 토큰) 또는 github-actions[bot](기본 토큰)인 것만 인정한다.
+            const trusted = (c) =>
+              c.author_association === 'OWNER' || c.user?.login === 'github-actions[bot]';
+            const comments = (await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number, per_page: 100,
-            });
+            })).filter(trusted);
             const tries = comments.filter((c) => c.body?.includes(MARK)).length;
 
             if (tries >= max) {
