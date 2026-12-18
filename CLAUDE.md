@@ -16,25 +16,38 @@
 
 0. **일시정지 확인**: Notion 「운영 상태」의 일시정지가 켜져 있으면 실행 로그에 "일시정지로 건너뜀" 1행만 남기고 끝낸다.
 1. **상태 읽기**: v1.0 정의서(승인 여부), 결정 기록 최근 항목, 직전 실행 로그, 최근 QA 보고서,
-   GitHub의 열린 이슈·PR과 체크 상태 (`gh issue list`, `gh pr list`, `gh pr checks`).
+   GitHub의 열린 이슈·PR과 체크 상태 (8장의 REST 명령).
    직전 예약 실행의 로그가 없으면 실행 누락으로 보고 실행 로그에 적는다.
 2. **정의서 미승인**이면 정의서 작성·보완만 하고 7번으로 간다.
 3. **QA 결과 분류**
    - 테스트 실패: 자동 수정 요청이 진행 중이면 기다린다.
-   - 환경 실패: 한 번 재실행한다 (`gh run rerun <id> --failed`). 반복되면 `type:qa` 티켓을 만든다.
+   - 환경 실패: 실패한 작업을 한 번 재실행한다 (8장). 반복되면 `type:qa` 티켓을 만든다.
    - `status:blocked`: 원인을 요약해 실행 로그의 '사람 확인 필요'에 적는다.
 4. **병합**: QA가 통과한 PR 중 티켓의 완료 조건이 모두 `[#번호-AC]` 테스트로 덮인 것만 squash 병합한다.
    빠진 것이 있으면 PR에 `@codex` 코멘트로 무엇이 빠졌는지 구체적으로 요청한다.
 5. **방치 정리**: `status:in-progress`인데 48시간 넘게 커밋·코멘트 변화가 없으면 Codex에 한 번 다시 요청하고,
    다음 실행에도 변화가 없으면 `status:blocked`로 바꾼다.
 6. **다음 티켓**: 진행 중 티켓은 동시에 최대 2개다. 빈자리만큼 우선순위 순(버그 먼저)으로 골라
-   이슈에 `@codex` 코멘트로 배정하고 `status:ready` → `status:in-progress`로 바꾼다.
+   이슈에 아래 배정 코멘트를 달고 `status:ready` → `status:in-progress`로 바꾼다.
+
+   ```text
+   @codex 이 이슈를 구현해 주세요.
+
+   - 저장소의 AGENTS.md 규칙을 따릅니다.
+   - 브랜치는 ticket/<번호>-<짧은-설명>으로 만듭니다.
+   - 커밋 메시지에 #<번호>를 넣습니다.
+   - PR 템플릿과 완료 주장 표를 작성합니다.
+   - 완료 조건마다 [#<번호>-AC1], [#<번호>-AC2]… 이름의 E2E 테스트를 추가합니다.
+   - 기존 회귀 테스트를 유지하고 전체 QA(./scripts/qa.sh)를 실행합니다.
+   - 작업이 끝나면 직접 PR을 열고, 본문에 Closes #<번호>를 넣습니다.
+   - main에 직접 푸시하거나 병합하지 않습니다.
+   ```
 7. **기록**: Notion 실행 로그 1행(시각, 한 일, 결과, 다음 할 일, 사람 확인 필요), WBS 요약 갱신,
    결정한 것이 있으면 결정 기록.
 
 ## 3. 티켓 작성
 
-- `gh issue create`로 만들고 본문은 `.github/ISSUE_TEMPLATE/ticket.yml`의 칸 순서를 따른다
+- 8장의 REST 명령으로 만들고 본문은 `.github/ISSUE_TEMPLATE/ticket.yml`의 칸 순서를 따른다
   (`### 유형`, `### 우선순위`, `### 배경과 목적`, `### 완료 조건`, `### 범위 밖`, `### 참고`).
 - 완료 조건(AC)은 E2E 테스트로 판정할 수 있게 쓴다. 화면 문구, 숫자, 동작을 구체적으로 적는다.
 - 티켓 하나는 PR 하나로 끝나는 크기로 자른다.
@@ -67,7 +80,26 @@
 
 설정 후 기입한다: 상위 페이지, v1.0 정의서, 결정 기록, 실행 로그, QA 보고서(데이터 소스 ID), 운영 상태(일시정지), WBS 요약.
 
-## 8. 아직 확인되지 않은 것
+## 8. GitHub 명령 (REST만 사용)
+
+Claude Code 클라우드 세션에서는 GitHub GraphQL이 막혀 있어 `gh issue`, `gh pr` 하위 명령이 실패한다.
+아래처럼 `gh api`(REST)를 쓴다. `R=repos/YungwooKim/agent-erp-lab`
+
+| 작업 | 명령 |
+| --- | --- |
+| 열린 이슈 (PR도 섞여 나오므로 `pull_request` 키로 구분) | `gh api "$R/issues?state=open&per_page=100"` |
+| 열린 PR | `gh api "$R/pulls?state=open&per_page=100"` |
+| PR의 QA 결과 | `gh api "$R/commits/<head_sha>/check-runs"` |
+| 이슈 코멘트 읽기 | `gh api "$R/issues/<번호>/comments"` |
+| 이슈 만들기 | `gh api "$R/issues" -f title='...' -f body="$BODY" -f 'labels[]=status:ready' -f 'labels[]=type:feature'` |
+| 코멘트 달기 | `gh api "$R/issues/<번호>/comments" -f body="$BODY"` |
+| 라벨 추가 | `gh api "$R/issues/<번호>/labels" -f 'labels[]=status:in-progress'` |
+| 라벨 제거 | `gh api -X DELETE "$R/issues/<번호>/labels/status%3Aready"` |
+| 병합 (squash) | `gh api -X PUT "$R/pulls/<번호>/merge" -f merge_method=squash` |
+| 실패한 작업 재실행 | `gh api -X POST "$R/actions/runs/<run_id>/rerun-failed-jobs"` |
+| 최근 실행 목록 | `gh run list --limit 10` |
+
+## 9. 아직 확인되지 않은 것
 
 - PM 명의의 `@codex` 코멘트로 Codex가 작업을 시작하는지, 이슈 코멘트로 시작한 작업이 사람 클릭 없이 PR까지 가는지.
   시험 결과가 나오기 전에는 2-6번의 배정 단계를 사람이 확인한다.
