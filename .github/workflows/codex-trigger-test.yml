@@ -1,0 +1,57 @@
+# @codex 트리거 시험용 (설계 문서 4장의 '확인 필요' 항목).
+# Actions가 단 코멘트로 Codex가 작업을 시작하는지, 어떤 토큰이어야 하는지 확인한다.
+#   github_token → github-actions[bot] 명의 (시험 C)
+#   pat          → CODEX_TRIGGER_PAT 소유자 명의 (시험 D)
+# 실행: Actions 탭 → "Codex trigger test" → Run workflow
+name: Codex trigger test
+
+on:
+  workflow_dispatch:
+    inputs:
+      number:
+        description: 코멘트를 달 이슈 또는 PR 번호
+        required: true
+        type: number
+      token:
+        description: 코멘트에 쓸 토큰
+        type: choice
+        options: [github_token, pat]
+        default: github_token
+      message:
+        description: "@codex 뒤에 붙일 지시"
+        type: string
+        default: AGENTS.md 규칙대로 이 이슈를 구현하고 PR을 열어 주세요.
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 토큰 확인
+        if: ${{ inputs.token == 'pat' }}
+        env:
+          HAS_PAT: ${{ secrets.CODEX_TRIGGER_PAT != '' }}
+        run: |
+          if [ "$HAS_PAT" != true ]; then
+            echo "::error::CODEX_TRIGGER_PAT 시크릿이 없습니다."
+            exit 1
+          fi
+
+      - uses: actions/github-script@v9
+        env:
+          NUMBER: ${{ inputs.number }}
+          MESSAGE: ${{ inputs.message }}
+          TOKEN_KIND: ${{ inputs.token }}
+        with:
+          github-token: ${{ inputs.token == 'pat' && secrets.CODEX_TRIGGER_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = Number(process.env.NUMBER);
+            const res = await github.rest.issues.createComment({
+              owner, repo, issue_number,
+              body: `@codex ${process.env.MESSAGE}\n\n<!-- trigger-test token=${process.env.TOKEN_KIND} -->`,
+            });
+            core.notice(`코멘트 작성: ${res.data.html_url} (작성자 ${res.data.user.login}, 토큰 ${process.env.TOKEN_KIND})`);

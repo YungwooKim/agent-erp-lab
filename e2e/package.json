@@ -1,0 +1,12 @@
+{
+  "name": "agent-erp-lab-e2e",
+  "private": true,
+  "description": "E2E tests run against the app started by docker compose",
+  "scripts": {
+    "test": "playwright test",
+    "report": "playwright show-report reports/html"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

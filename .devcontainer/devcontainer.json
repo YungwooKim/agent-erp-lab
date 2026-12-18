@@ -1,0 +1,12 @@
+{
+  "name": "agent-erp-lab",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": { "label": "app" }
+  },
+  "postCreateCommand": "cp -n .env.example .env; cd e2e && npm ci && npx playwright install --with-deps chromium"
+}

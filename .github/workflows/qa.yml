@@ -1,0 +1,174 @@
+# 자동 QA: 깨끗한 러너에서 docker compose로 앱을 띄우고 Playwright E2E를 돌린다.
+# 결과는 '통과 / 테스트 실패 / 환경 실패'로 나눠 Notion 「QA 보고서」에 기록하고,
+# PR에서 테스트가 실패하면 Codex에 수정을 요청한다 (재시도 상한을 넘으면 status:blocked).
+#
+# 필요한 설정 (없으면 해당 단계만 건너뜀)
+#   Secrets:   NOTION_TOKEN, CODEX_TRIGGER_PAT (없으면 GITHUB_TOKEN으로 코멘트)
+#   Variables: NOTION_QA_DATA_SOURCE_ID, MAX_FIX_RETRIES (기본 3)
+name: QA
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: qa-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: E2E (docker compose + Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      APP_PORT: "3000"
+      BASE_URL: http://127.0.0.1:3000
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BRANCH: ${{ github.head_ref || github.ref_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        id: node
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      - name: E2E 의존성 설치
+        id: deps
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: 앱 기동 (docker compose)
+        id: up
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait --wait-timeout 180
+
+      - name: E2E 실행
+        id: e2e
+        working-directory: e2e
+        run: npx playwright test
+
+      - name: 결과 분류
+        id: classify
+        if: ${{ !cancelled() }}
+        env:
+          NODE_OUTCOME: ${{ steps.node.outcome }}
+          DEPS_OUTCOME: ${{ steps.deps.outcome }}
+          UP_OUTCOME: ${{ steps.up.outcome }}
+          E2E_OUTCOME: ${{ steps.e2e.outcome }}
+        run: |
+          if [ "$NODE_OUTCOME" != success ] || [ "$DEPS_OUTCOME" != success ] || [ "$UP_OUTCOME" != success ]; then
+            result=env_fail
+          elif [ "$E2E_OUTCOME" = success ]; then
+            result=pass
+          elif [ ! -s e2e/reports/results.json ]; then
+            result=env_fail
+          else
+            result=test_fail
+          fi
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          {
+            echo "### QA 결과: $result"
+            echo
+            node .github/scripts/qa-report.mjs summary || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 앱 로그 수집
+        if: ${{ !cancelled() && steps.classify.outputs.result != 'pass' }}
+        run: docker compose logs --no-color > compose.log 2>&1 || true
+
+      - name: 리포트 업로드
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            e2e/reports/
+            e2e/test-results/
+            compose.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Notion 「QA 보고서」에 기록
+        if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_QA_DATA_SOURCE_ID: ${{ vars.NOTION_QA_DATA_SOURCE_ID }}
+          QA_RESULT: ${{ steps.classify.outputs.result }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          TICKET_TEXT: ${{ github.event.pull_request.title }} ${{ github.event.pull_request.body }} ${{ github.head_ref }}
+        run: node .github/scripts/qa-report.mjs notion
+
+      - name: 테스트 실패 시 Codex에 수정 요청
+        if: >-
+          ${{ !cancelled()
+          && github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && steps.classify.outputs.result == 'test_fail' }}
+        uses: actions/github-script@v9
+        env:
+          MAX_RETRIES: ${{ vars.MAX_FIX_RETRIES || '3' }}
+          TOKEN_KIND: ${{ secrets.CODEX_TRIGGER_PAT != '' && 'pat' || 'github_token' }}
+        with:
+          github-token: ${{ secrets.CODEX_TRIGGER_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const { execFileSync } = require('node:child_process');
+            const summary = execFileSync('node', ['.github/scripts/qa-report.mjs', 'summary'], { encoding: 'utf8' });
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const issue_number = pr.number;
+            const MARK = '<!-- qa-auto-fix -->';
+            const BLOCKED = '<!-- qa-blocked -->';
+            const max = Number(process.env.MAX_RETRIES) || 3;
+            const runUrl = process.env.RUN_URL;
+
+            if ((pr.labels ?? []).some((l) => l.name === 'status:blocked')) {
+              core.info('status:blocked 라벨이 있어 수정 요청을 보내지 않습니다.');
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100,
+            });
+            const tries = comments.filter((c) => c.body?.includes(MARK)).length;
+
+            if (tries >= max) {
+              if (!comments.some((c) => c.body?.includes(BLOCKED))) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['status:blocked'] });
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number,
+                  body: [
+                    `자동 수정 요청이 상한(${max}회)에 도달해 status:blocked로 바꿨습니다. 사람 확인이 필요합니다.`,
+                    '', summary, '', `- 실행 기록: ${runUrl}`, '', BLOCKED,
+                  ].join('\n'),
+                });
+              }
+              return;
+            }
+
+            await github.rest.issues.createComment({
+              owner, repo, issue_number,
+              body: [
+                '@codex E2E 테스트가 실패했습니다. 아래 실패 원인을 고쳐 이 브랜치에 푸시해 주세요.',
+                'AGENTS.md 규칙대로, 테스트를 지우거나 건너뛰거나 기대값을 바꿔서 통과시키지 마세요.',
+                '', summary, '',
+                `- 실행 기록: ${runUrl}`,
+                `- 커밋: ${process.env.HEAD_SHA}`,
+                `- 자동 수정 요청 ${tries + 1}/${max}`,
+                '', `${MARK}<!-- token=${process.env.TOKEN_KIND} -->`,
+              ].join('\n'),
+            });
